@@ -1,0 +1,461 @@
+---
+title: "Homework 5 - Breast Cancer Wisconsin"
+author: "Kenzie Quirk"
+date: "2026-05-31"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+library(tidyverse)
+library(caret)
+library(ggplot2)
+library(GGally)
+library(psych)
+library(factoextra)
+library(rattle)
+library(kknn)
+library(pROC)
+```
+
+# Part a: Data Gathering and Integration
+**The first part is to get the data you will use. You may use anything that has not been used in an assignment or tutorial. It must have at least 100 data points and must include both numerical and categorial (or ordinal) variables. I recommend keeping this relatively straightforward because data cleaning can take a lot of time if you choose a large, messy dataset. Kaggle (https://www.kaggle.com/datasets) and the University of California at Irvine (UCI) (https://archive.ics.uci.edu/ml/index.php) maintain collections of datasets, some even telling you if they are good examples for testing specific machine learning techniques. You may also choose to join together more than one dataset, for example to merge data on health outcomes by US state with a dataset on food statistics per state. Merging data is not required and will earn you a bonus point in this step.**
+
+```{r}
+feature_names <-c("radius","texture","perimeter","area","smoothness","compactness","concavity","concave_points","symmetry","fractal_dimension")
+
+col_names<-c("id","diagnosis",paste0(feature_names,"_mean"),paste0(feature_names,"_se"),paste0(feature_names,"_worst"))
+
+wdbc<-read.csv("wdbc.data",header=FALSE,col.names=col_names)
+
+
+cat("Dataset dimensions:", dim(wdbc), "\n")
+cat("Columns:", ncol(wdbc), "\n")
+head(wdbc[, 1:8])
+```
+The dataset used for this assignment is the Breast Cancer Wisconsin (Diagnostic) dataset from the UCI Machine Learning Repository. It contains 569 instances of breast cancer mass fine needle aspirate (FNA) samples, each labeled as M (Malignant) or B (Benign). For each sample, 30 real-valued numerical features describe characteristics of the cell nuclei found in the digitized image. These 30 features are computed from 10 base measurements (radius, texture, perimeter, area, smoothness, compactness, concavity, concave points, symmetry, and fractual dimension), each summarized three ways: mean, standard error, and worst (the mean of the three largest values). The dataset therefore contains both a categorical variable (diagnosis) and a lot of numerical predictors, making it well suited for the full data mining pipeline. Also, no data merging or joining was required for this assignment!
+
+
+
+# Part b: Data Exploration
+**Using data exploration to understand what is happening is important throughout the pipeline, and is not limited to this step. However, it is important to use some exploration early on to make sure you understand your data. You must at least consider the distributions of each variable and at least some of the relationships between pairs of variables.**
+
+## Distribution of target variable
+```{r}
+diag_counts <-wdbc%>%count(diagnosis)
+
+ggplot(wdbc, aes(x=diagnosis, fill=diagnosis))+geom_bar()+geom_text(data=diag_counts, aes(x=diagnosis,y=n,label=n)) +scale_fill_manual(values=c("B"="blue","M"="red"))+xlab("diagnosis")+ylab("count")+ggtitle("Class Distribution: Benign(B) vs. Malignant (M)")
+
+
+```
+There are 357 benign and 212 malignant samples.
+
+## Distributions of mean features by diagnosis
+
+```{r}
+wdbc %>%
+  select(diagnosis, ends_with("_mean")) %>%
+  pivot_longer(cols = -diagnosis, names_to = "feature", values_to = "value") %>%
+  ggplot(aes(x = diagnosis, y = value, fill = diagnosis)) +
+  geom_boxplot() +
+  facet_wrap(~feature, scales = "free_y") +
+  scale_fill_manual(values = c("B" = "steelblue", "M" = "tomato")) +
+  theme(axis.text.x = element_blank(), axis.ticks.x = element_blank()) +
+  ggtitle("Mean Feature Distributions by Diagnosis")
+
+
+```
+Most mean features shows a clear separation between benign and malignant tumors. Features like area mean, perimeter mean, radius mean, concavity mean, and concave points mean have the most distinct differences between the two classes. These will probably be the most important predictors. 
+
+## Summary statistics 
+
+```{r}
+describe(wdbc %>% select(ends_with("_mean")))
+```
+Several features like area mean and perimeter mean have large standard deviations and skewness, meaning there are extreme high-end values driven by the malignant cases. This means I have to address this in the cleaning step.
+
+## Correlation matrix of mean features
+
+```{r}
+wdbc %>%
+  select(ends_with("_mean")) %>%
+  cor() %>%
+  round(2)
+
+```
+High correlation among size-related features like radius mean, perimeter mean, and area mean are nearly perfectly correlated. Compactness, concavity, and concave points are also strongly correlated. These redundancies could be addressed with PCA or feature selection
+
+
+## scatterplot matrix of key features
+
+```{r}
+wdbc %>%
+  select(diagnosis, radius_mean, texture_mean, area_mean,
+         concavity_mean, smoothness_mean) %>%
+  ggpairs(aes(color = diagnosis, alpha = 0.4),
+          upper = list(continuous = wrap("cor", size = 3))) +
+  ggtitle("Scatterplot Matrix of Selected Mean Features")
+```
+The scatterplot matrix confirms strong visual separation between classes on radius, area, and concavity. Texture and smoothness are less discriminating on their own but may still add predictive value in a multi-feature model. 
+
+
+
+
+# Part c: Data Cleaning
+**Don’t forget – this can take a lot of the time of the whole process. Your cleaning process must ensure that there are no missing values and all outliers must be considered. It may be reasonable to just remove rows with missing values, however, if your data or small or that would change the distributions of the variables, that will not be adequate and you will need to consider other options, as discussed in the modules on cleaning. Depending on your data and what you plan to do with it, you may also need to apply other processes we discussed. For example, clean up strings for consistency, deal with date formatting, change variable types between categorical and numeric, bin, smooth, group, aggregate or reshape. Make the case with visualization or by showing resulting summary statistics that your data are clean enough to continue with your analysis.**
+
+## Remove ID column
+
+```{r}
+wdbc <- wdbc %>% select(-id)
+cat("Columns after removing ID:", ncol(wdbc), "\n")
+
+```
+## outliers
+
+```{r}
+boxplot(wdbc %>% select(ends_with("_mean")),
+        main = "Boxplots of Mean Features (Outlier Inspection)",
+        las  = 2,
+        col  = "lightblue",
+        cex.axis = 0.65)
+
+```
+Several features like area mean, perimeter mean, and concavity mean show extreme high end values. However, in a medical context like breast cancer, these are probably clinically meaningful. Removing these observations would risk discarding the most diagnostically informative samples. Therefore I am going to keep all rows
+
+## Convert target to factor 
+
+```{r}
+wdbc$diagnosis <- as.factor(wdbc$diagnosis)
+
+cat("Final dataset dimensions:", dim(wdbc), "\n")
+cat("Diagnosis class distribution:\n")
+table(wdbc$diagnosis)
+
+```
+Data is clean! no missing values, ID removed, and target variable is properly encoded as a factor 
+
+# Part d: Data Preprocessing
+**In some cases, preprocessing is absolutely necessary. It is rarely a bad idea. Make the case for what is and is not necessary given what you plan to do with the data. This could include making dummy variables, applying normalization, binning and/or smoothing, and other transformations (see course module).**
+
+## Normalization
+```{r}
+features <- wdbc %>% select(-diagnosis)
+label    <- wdbc$diagnosis
+
+preproc       <- preProcess(features, method = c("center", "scale"))
+features_norm <- predict(preproc, features)
+
+summary(features_norm[, 1:5])
+```
+```{r}
+# Recombine normalized features with the diagnosis label for classification use
+wdbc_norm            <- features_norm
+wdbc_norm$diagnosis  <- label
+
+cat("Normalized dataset dimensions:", dim(wdbc_norm), "\n")
+head(wdbc_norm[, 1:6])
+```
+normalization is necessary because the features of the dataset operate on different scales like area mean ranges from 143 to 2501 but fractal dimension mean ranges from 0.05 to 0.10. Without normalization analysis may be driven by high end values and distance calculations would be meaningless.
+
+
+# Part e: Clustering
+**Remove any labels from your data and use clustering to discover any built-in structure. Use an appropriate method to determine the number of clusters. If your data have labels, compare the clusters to those labels. If not, visualize the clustering results by making a PCA projection and coloring the points by cluster assignment. Note that PCA only works for numerical variables, so if your data have just a few categoricals, you may skip them. If there are many, use dummy variables or choose a different method for making a projection. One way is to make the distance matrix first (we covered a method for distance matrices using categorical variables in the clustering tutorial) and then apply PCA to that matrix. This is actually a way to calculate an MDS projection, a very popular method.**
+
+## Optimal number of clusters
+
+```{r}
+set.seed(123)
+#elbow
+fviz_nbclust(features_norm, kmeans, method = "wss") +
+  ggtitle("Elbow Method – Within-Cluster Sum of Squares")
+
+#silhouette
+fviz_nbclust(features_norm, kmeans, method = "silhouette") +
+  ggtitle("Silhouette Method – Average Silhouette Score")
+
+```
+Elbow and silhouette method both suggest k=2 as optimal number of clusters, which makes sense with the two known diagnosis classes
+
+## k means
+```{r}
+set.seed(123)
+fit_km <- kmeans(features_norm, centers = 2, nstart = 25)
+
+cat("Cluster sizes:", fit_km$size, "\n")
+cat("Within-cluster SS:", fit_km$withinss, "\n")
+```
+
+## Compare clusters to actual labels
+```{r}
+pca_result <- prcomp(features_norm)
+rotated_df <- as.data.frame(pca_result$x)
+rotated_df$Cluster   <- as.factor(fit_km$cluster)
+rotated_df$Diagnosis <- label
+
+ggplot(rotated_df, aes(x = PC1, y = PC2, col = Cluster)) +
+  geom_point(alpha = 0.45) +
+  scale_color_manual(values = c("1" = "#E7B800", "2" = "#00AFBB")) +
+  ggtitle("PCA Projection — K-Means Cluster Assignments")
+
+ggplot(rotated_df, aes(x = PC1, y = PC2, col = Diagnosis)) +
+  geom_point(alpha = 0.45) +
+  scale_color_manual(values = c("B" = "steelblue", "M" = "tomato")) +
+  ggtitle("PCA Projection — Actual Diagnosis Labels")
+
+```
+Comparing the two plots, the K means cluster assignments are close to the actual benign/malignant labels. The two groups separate cleaning in PCA along PC1. 
+
+
+## Cross tabulation: clusters vs. actual labels
+```{r}
+result_cluster <- data.frame(Diagnosis = label,
+                             Cluster   = as.factor(fit_km$cluster))
+
+result_cluster %>%
+  group_by(Cluster) %>%
+  select(Cluster, Diagnosis) %>%
+  table()
+
+```
+Cross tabulation reveals that k-means successfully discovered the two natural groupings: one cluster maps mostly to benign cases and the other to malignant cases, even without being given the labels. This unsupervised signal confirms that the 30 features carry a lot of discriminative information. 
+
+
+
+
+# Part f: Classification or Regression
+**Use at least two classifiers to predict a label in your data. If a label was not provided with the data, use the clustering from the previous part. Follow the process for choosing the best parameters for your choice of classifier. Compare the accuracy of the two. b. Use a regression model, try with and without regularization (Try Lasso or Ridge or both but at least one). Compare the accuracy of the simple and the regularized model(s)**
+
+Apply two classifiers to predict diagnosis, a decision tree and kNN. 
+
+## Train/test split
+
+```{r}
+set.seed(42)
+index     <- createDataPartition(y = wdbc_norm$diagnosis, p = 0.70, list = FALSE)
+train_set <- wdbc_norm[ index, ]
+test_set  <- wdbc_norm[-index, ]
+
+cat("Training rows:", nrow(train_set), "\n")
+cat("Testing rows: ", nrow(test_set),  "\n")
+cat("Train class distribution:\n")
+table(train_set$diagnosis)
+cat("Test class distribution:\n")
+table(test_set$diagnosis)
+
+```
+
+
+## model 1: decision tree
+
+```{r}
+train_control <- trainControl(method = "cv", number = 10)
+
+tree_model <- train(diagnosis ~ .,
+                    data      = train_set,
+                    method    = "rpart1SE",
+                    trControl = train_control)
+
+tree_model
+
+pred_tree <- predict(tree_model, test_set)
+cm_tree   <- confusionMatrix(test_set$diagnosis, pred_tree)
+cat("--- Decision Tree Test Set Accuracy ---\n")
+cm_tree
+
+fancyRpartPlot(tree_model$finalModel, caption = "Decision Tree — WDBC Diagnosis")
+
+
+var_imp_tree <- varImp(tree_model, scale = FALSE)
+plot(var_imp_tree, top = 10,
+     main = "Top 10 Variable Importances — Decision Tree")
+
+```
+
+
+## model 2: kNN
+
+```{r}
+tuneGrid_knn <- expand.grid(
+  kmax     = 3:13,
+  kernel   = c("rectangular", "cos"),
+  distance = 1:3
+)
+
+knn_model <- train(diagnosis ~ .,
+                   data      = train_set,
+                   method    = "kknn",
+                   trControl = train_control,
+                   tuneGrid  = tuneGrid_knn)
+
+# Show the best tuning parameters
+knn_model$bestTune
+
+# Plot accuracy across k values (averaged over other parameters)
+knn_results <- knn_model$results %>%
+  group_by(kmax, kernel) %>%
+  mutate(avgAcc = mean(Accuracy))
+
+ggplot(knn_results, aes(x = kmax, y = avgAcc, color = kernel)) +
+  geom_point(size = 2) +
+  geom_line() +
+  ylab("Average CV Accuracy") +
+  xlab("k (kmax)") +
+  ggtitle("kNN Accuracy vs. k — Averaged Over Distance Powers")
+
+pred_knn <- predict(knn_model, test_set)
+cm_knn   <- confusionMatrix(test_set$diagnosis, pred_knn)
+cat("--- kNN Test Set Accuracy ---\n")
+cm_knn
+
+```
+
+
+## model comparison
+
+```{r}
+comp_df <- data.frame(
+  Model    = c("Decision Tree", "kNN"),
+  Accuracy = round(c(cm_tree$overall["Accuracy"],
+                     cm_knn$overall["Accuracy"]), 4)
+)
+
+print(comp_df)
+
+ggplot(comp_df, aes(x = Model, y = Accuracy, fill = Model)) +
+  geom_bar(stat = "identity", width = 0.5, show.legend = FALSE) +
+  geom_text(aes(label = Accuracy), vjust = -0.4, size = 5) +
+  ylim(0, 1.05) +
+  ggtitle("Test Set Accuracy: Decision Tree vs. kNN") +
+  scale_fill_manual(values = c("Decision Tree" = "steelblue", "kNN" = "tomato"))
+
+
+```
+kNN classifer achieves the higher test set accuracy and will be used for evaluation in the next section. kNN's strength here comes from the fact that after normalization, the classes form well separated regions in feature space, which distance based methods (like kNN) can exploit effectively. 
+
+
+
+# Part g: Evaluation
+**Using the better classifier from the previous step, perform a more sophisticated evaluation using the tools of Week 9. Specifically, (1) produce a 2x2 confusion matrix (if your dataset has more than two classes, bin the classes into two groups and rebuild the model), (2) calculate the precision and recall manually, and finally (3) produce an ROC plot (see Tutorial 9). Explain how these performance measures makes your classifier look compared to accuracy.**
+
+
+
+```{r}
+train_control_roc <- trainControl(
+  method          = "cv",
+  number          = 10,
+  classProbs      = TRUE,        
+  summaryFunction = twoClassSummary
+)
+
+best_model <- train(diagnosis ~ .,
+                    data      = train_set,
+                    method    = "kknn",
+                    trControl = train_control_roc,
+                    tuneGrid  = tuneGrid_knn,
+                    metric    = "ROC")
+
+pred_best      <- predict(best_model, test_set)
+pred_best_prob <- predict(best_model, test_set, type = "prob")
+
+head(pred_best_prob)
+```
+
+## 2x2 confusion matrix
+
+positive = M since correctly identifying cancer cases is priority
+
+```{r}
+cm_best <- confusionMatrix(test_set$diagnosis, pred_best, positive = "M")
+cm_best
+
+```
+
+
+## Manual precision and recall
+```{r}
+# Rows = Prediction, Columns = Reference (actual)
+TP <- cm_best$table["M", "M"]   # Predicted M, Actual M
+TN <- cm_best$table["B", "B"]   # Predicted B, Actual B
+FP <- cm_best$table["M", "B"]   # Predicted M, Actual B (false alarm)
+FN <- cm_best$table["B", "M"]   # Predicted B, Actual M (missed cancer)
+
+cat("True Positives  (TP):", TP, "\n")
+cat("True Negatives  (TN):", TN, "\n")
+cat("False Positives (FP):", FP, "\n")
+cat("False Negatives (FN):", FN, "\n\n")
+
+# Precision = TP / (TP + FP)
+# "Of all the cases we flagged as malignant, what fraction truly were?"
+precision <- TP / (TP + FP)
+
+# Recall (Sensitivity) = TP / (TP + FN)
+# "Of all actual malignant cases, what fraction did we correctly catch?"
+recall <- TP / (TP + FN)
+
+cat("Precision : TP / (TP + FP) =", TP, "/", TP + FP, "=", round(precision, 4), "\n")
+cat("Recall    : TP / (TP + FN) =", TP, "/", TP + FN, "=", round(recall,    4), "\n")
+
+```
+A false positive means an unnecessary biopsy or anxiety for the patient. A false negative means missed cancer, which is extremely dangerous. In medical context, maximizing recall is the priority because a high recall tells us that few malignant cases are being missed. The trade off is that slightly more flase alarms may be acceptable.
+
+
+
+
+## ROC curve
+```{r}
+roc_curve <- roc(response  = test_set$diagnosis,
+                 predictor = pred_best_prob$M,
+                 levels    = c("B", "M"))  # B = negative, M = positive
+
+plot(roc_curve,
+     main = "ROC Curve — kNN Classifier (Positive Class: Malignant)",
+     col  = "blue",
+     lwd  = 2)
+abline(a = 0, b = 1, lty = 2, col = "gray", lwd = 1.5)
+legend("bottomright",
+       legend = paste("AUC =", round(auc(roc_curve), 4)),
+       col = "blue", lwd = 2)
+
+cat("AUC:", round(auc(roc_curve), 4), "\n")
+
+
+```
+ROC curve plots true positive rate on the y-axis against false positive rate on the x-axis across all possible classification thresholds. The diagonal dashed line represents a random classifer. A perfect classifer would hug the top-left corner. Our kNN model AUC is close to 1.0, meaning there is good discrimination between benign and malignant cases across thresholds. 
+
+
+
+
+# part h: Report
+**In a single document, include the answers to all of the parts of this Problem, including this one. The report component specifically is about your overall takeaways from your data. What was interesting from your analysis?**
+
+The breast cancer wisconsin diagnostic dataset proved to be ideal case study for the full data mining pipeline
+
+**exploration** revealed that malignant tumors consistently have larger, more irregular cell nuclei than benign ones. Features measuring size (radius, area, perimeter) and shape irregularity (concavity, concave points, compactness) were the strongest discriminators. High correlations among size related features suggest that this dataset could be effectively reduced in dimensionality without much loss. 
+
+**cleaning** was straight-forward - no missing values were present. The extreme high end values in area and perimeter were retained because they reflect genuine tumor biology rather than data entry errors. Removing them would have discarded clinically valuable information about the most aggressive tumors. 
+
+**preprocessing** z score normalization was essential for kNN and K-means because these algorithms rely on distance measurments. Without it, the large scale features (area, perimeter) would dominate distance calculations entirely. 
+
+**clustering** with K-means (k=2) was remarkably successful: even without access to the true labels, the algorithm separated the data into two groups that map directly onto benign vs. malignant diagnoses. This confirms that the 30 features encode strong and consistent differences between the two conditions
+
+**classification** showed that both the decision tree and kNN performed very well, with kNN achieving higher test accuracy. The decision tree's variable importance highlighted size-related and concavity "worst" features as most discriminative, consistent with the exploratory analysis. 
+
+**evaluation** with precision, recall, and ROC confirmed that the kNN is a strong performer. In a real-world screening context, recall (sensitivity) would be the most critical metrix - a missed malignant case carries far greater risk than a false alarm. The high AUC demonstrates that the model can maintain both high sensiticity and high specificity across a wide range of decision thresholds. 
+
+**overall takeaway** Machine learning can reliably differentiate benign from malignant breast tumors using digitized image features, achieving near clinican level accuracy. The alignment between unsupervised clustering and the true labels is striking and suggests that nuclear morphology features capture the biological reality of malignancy. 
+
+This is important because it allows us to use machine learning to predict if a tumor on a patient is benign or malignant. It also tells us that the factors measured are accurate predictors of tumor status, telling us that these measurements should be continued to be taken for future cancer patients. 
+
+Next steps would be to apply this prediction test for future breast cancer patients. Additionally, measurements could be taken for other kinds of tumors, not just breast cancer, to see if these measurements accurately predict different types of cancer. 
+
+
+# part i: Reflection
+**The final section of the report is a (short) paragraph reflecting on the course as a whole and what you have learned. The goal is not actually feedback for the course but to get you to think back about what you have learned and how your perspective on data science has changed.**
+
+I have learned a lot about machine learning! Before this class I did not have much experience with the data mining pipeline, just experience with coding in R, visualization, and regression. I really enjoyed working myself through the data mining pipeline and find it interesting how much we can learn from a dataset. I hope to apply this learning in my career (biostatistics) and have developed a deeper appreciation for manipulating data. 
+
+One thing I did not expect was to learn so much about R studio. I have used R before but this class made me more comfortable coding and manipulating data in this platform. I have developed a deep apperciation for ggplot and can't wait to mess around with plotting data in the future!
+
+
+
